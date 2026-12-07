@@ -14,6 +14,20 @@ use std::time::Duration;
 
 pub type Res<T> = Result<T, String>;
 
+enum GetError {
+    Transport(reqwest::Error),
+    Protocol(String),
+}
+
+impl std::fmt::Display for GetError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Transport(e) => write!(f, "falha de conexão: {e}"),
+            Self::Protocol(message) => f.write_str(message),
+        }
+    }
+}
+
 pub struct Dvr {
     cfg: Config,
     http: Client,
@@ -94,6 +108,10 @@ impl Dvr {
 
     /// GET com Digest. `path_query` deve começar com '/' e já estar codificado.
     fn get(&self, path_query: &str, timeout: Option<Duration>) -> Res<Response> {
+        self.get_response(path_query, timeout).map_err(|e| e.to_string())
+    }
+
+    fn get_response(&self, path_query: &str, timeout: Option<Duration>) -> Result<Response, GetError> {
         let url = format!("{}{}", self.base(), path_query);
         let send = |auth: Option<String>| {
             let mut req = self.http.get(&url);
@@ -103,7 +121,7 @@ impl Dvr {
             if let Some(a) = auth {
                 req = req.header("Authorization", a);
             }
-            req.send().map_err(|e| format!("falha de conexão: {e}"))
+            req.send().map_err(GetError::Transport)
         };
 
         let resp = send(self.authorization(path_query))?;
@@ -114,14 +132,14 @@ impl Dvr {
             .headers()
             .get("www-authenticate")
             .and_then(|h| h.to_str().ok())
-            .ok_or("DVR pediu autenticação sem desafio Digest")?
+            .ok_or_else(|| GetError::Protocol("DVR pediu autenticação sem desafio Digest".into()))?
             .to_string();
-        let parsed = digest_auth::parse(&challenge).map_err(|e| e.to_string())?;
+        let parsed = digest_auth::parse(&challenge).map_err(|e| GetError::Protocol(e.to_string()))?;
         *self.prompt.lock().unwrap() = Some(parsed);
 
         let resp = send(self.authorization(path_query))?;
         if resp.status() == StatusCode::UNAUTHORIZED {
-            return Err("usuário ou senha inválidos (ou usuário bloqueado temporariamente)".into());
+            return Err(GetError::Protocol("usuário ou senha inválidos (ou usuário bloqueado temporariamente)".into()));
         }
         Ok(resp)
     }
@@ -212,11 +230,35 @@ impl Dvr {
     }
 
     pub fn snapshot(&self, channel: u32) -> Res<Vec<u8>> {
-        let resp = self.get(&format!("/cgi-bin/snapshot.cgi?channel={channel}"), Some(Duration::from_secs(10)))?;
-        if !resp.status().is_success() {
-            return Err(format!("HTTP {}", resp.status()));
+        let uri = format!("/cgi-bin/snapshot.cgi?channel={channel}");
+        let http = self.get_response(&uri, Some(Duration::from_secs(10))).and_then(|resp| {
+            if !resp.status().is_success() {
+                return Err(GetError::Protocol(format!("HTTP {}", resp.status())));
+            }
+            resp.bytes().map(|bytes| bytes.to_vec()).map_err(GetError::Transport)
+        });
+        match http {
+            Ok(bytes) => Ok(bytes),
+            Err(GetError::Transport(e)) => self.snapshot_rtsp(channel)
+                .map_err(|detail| format!("Miniatura HTTP: {e}. Stream extra: {detail}")),
+            Err(e) => Err(e.to_string()),
         }
-        Ok(resp.bytes().map_err(|e| e.to_string())?.to_vec())
+    }
+
+    fn snapshot_rtsp(&self, channel: u32) -> Res<Vec<u8>> {
+        // Mesmo que o DVR abra o RTSP sem entregar quadros, libera a fila em até 6 s.
+        let out = Command::new("timeout")
+            .args(["-s", "KILL", "6s", "ffmpeg", "-nostdin", "-loglevel", "error",
+                "-rtsp_transport", "tcp", "-allowed_media_types", "video", "-analyzeduration", "500000",
+                "-timeout", "3000000", "-i", &self.live_url(channel, true), "-frames:v", "1",
+                "-vf", "scale='min(640,iw)':-2", "-c:v", "mjpeg", "-f", "image2pipe", "pipe:1"])
+            .stdin(Stdio::null()).stderr(Stdio::null()).output()
+            .map_err(|e| format!("falha ao iniciar a captura: {e}"))?;
+        if out.status.success() && !out.stdout.is_empty() {
+            Ok(out.stdout)
+        } else {
+            Err("nenhum quadro recebido".into())
+        }
     }
 
     // ----- Gravações -----

@@ -69,6 +69,13 @@ impl Channel {
     }
 }
 
+// Distribui os pedidos pelo intervalo da grade, inclusive quando vários canais
+// vencem juntos ao iniciar. A variação evita sincronizar dois clientes.
+fn request_gap(interval: Duration, channels: usize, jitter_ms: u64) -> Duration {
+    (interval / channels.max(1) as u32).clamp(Duration::from_millis(400), Duration::from_secs(4))
+        + Duration::from_millis(jitter_ms)
+}
+
 pub fn run(
     dvr: &Dvr,
     count: usize,
@@ -142,7 +149,7 @@ pub fn run(
             next = (i + 1) % count;
             sequence += 1;
             next_request =
-                Instant::now() + Duration::from_millis(400 + seed.hash_one(sequence) % 500);
+                Instant::now() + request_gap(delay, count, seed.hash_one(sequence) % 500);
         } else {
             std::thread::sleep(Duration::from_millis(150));
         }
@@ -163,6 +170,16 @@ mod tests {
         assert_eq!(load(&path).unwrap().0.dimensions(), (20, 11));
         std::fs::write(&path, b"incompleto").unwrap();
         assert!(load(&path).is_none());
+    }
+
+    #[test]
+    fn distribui_pedidos_quando_dezoito_canais_vencem_juntos() {
+        let gap = request_gap(Duration::from_secs(60), 18, 250);
+        assert!((Duration::from_millis(3500)..Duration::from_millis(3600)).contains(&gap));
+        assert_eq!(
+            request_gap(Duration::from_secs(1), 18, 0),
+            Duration::from_millis(400)
+        );
     }
 
     #[test]
