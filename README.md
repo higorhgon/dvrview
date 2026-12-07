@@ -11,15 +11,34 @@ O que dá para fazer:
 - Ler e alterar as configurações do DVR, seção por seção (codificação, imagem, gravação, detecção de movimento, rede, NTP etc.). Nada é aplicado sem você confirmar.
 - Ver modelo, firmware, número de série, hora e estado do HD.
 
-## Requisitos
+## Instalação
 
-Precisa do `ffmpeg` no PATH, que decodifica o vídeo do player. O `mpv` é opcional e só serve para o botão "Abrir no mpv".
+No Arch (e no Omarchy), pelo meu repositório pacman [arch-repo](https://github.com/higorhgon/arch-repo):
 
-## Uso
+```sh
+sudo pacman -Syu dvrview-git
+```
+
+Em qualquer outra distribuição, baixe o AppImage da [última release](../../releases/latest). Ele já traz o ffmpeg e roda onde a glibc for igual ou mais nova que a do Ubuntu 24.04 (Linux Mint 22, Fedora, Debian 13...):
+
+```sh
+chmod +x dvrview-*-x86_64.AppImage
+./dvrview-*-x86_64.AppImage
+```
+
+## Compilar
+
+Precisa do Rust e do `ffmpeg` no PATH, que decodifica o vídeo do player. O `mpv` é opcional e só serve para o botão "Abrir no mpv".
 
 ```bash
-cargo run --release
+bin/build      # target/release/dvrview
+bin/test       # testes e clippy, os mesmos do CI
+bin/appimage   # dist/dvrview-<versão>-x86_64.AppImage, num container Ubuntu 24.04
 ```
+
+O PKGBUILD fica em `packaging/PKGBUILD`.
+
+## Uso
 
 A configuração fica em `~/.config/dvrview/config.toml`, com permissão 600. A senha só vai para esse arquivo se "Lembrar senha" estiver marcado.
 
