@@ -76,6 +76,10 @@ impl Dvr {
         Ok(Self { cfg, http, prompt: Mutex::new(None), preferred_download: Mutex::new(None) })
     }
 
+    pub fn cache_identity<'a>(&'a self, serial: &'a str) -> (&'a str, bool, u16, &'a str, &'a str) {
+        (&self.cfg.host, self.cfg.https, self.cfg.http_port, &self.cfg.user, serial)
+    }
+
     fn base(&self) -> String {
         let scheme = if self.cfg.https { "https" } else { "http" };
         format!("{scheme}://{}:{}", self.cfg.host, self.cfg.http_port)

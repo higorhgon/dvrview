@@ -3,6 +3,7 @@ mod config;
 mod dahua;
 mod datepicker;
 mod player;
+mod snapshots;
 mod theme;
 
 fn main() -> eframe::Result {

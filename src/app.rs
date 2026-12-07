@@ -2,13 +2,14 @@ use crate::config::Config;
 use crate::dahua::{self, Dvr, RecordFile, Res};
 use crate::player::Player;
 use crate::theme::ThemeWatcher;
-use eframe::egui::{self, Color32, ColorImage, RichText, TextureHandle, TextureOptions};
+use crate::snapshots::{self, Snapshot};
+use eframe::egui::{self, Color32, RichText, TextureHandle, TextureOptions};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::SystemTime;
 
 const CONFIG_SECTIONS: &[(&str, &str)] = &[
     ("ChannelTitle", "Nomes dos canais"),
@@ -41,7 +42,7 @@ enum Tab {
 enum Msg {
     LoggedIn(Arc<Dvr>, Vec<String>, Vec<(String, String)>),
     LoginFailed(String),
-    Snapshot(u32, Res<ColorImage>),
+    Snapshot(Arc<AtomicBool>, u32, Res<Snapshot>),
     Files(Res<Vec<RecordFile>>),
     ConfigLoaded(Res<Vec<(String, String)>>),
     ConfigSaved(Res<()>),
@@ -71,11 +72,6 @@ struct Job {
     label: String,
     state: JobState,
     cancel: Arc<AtomicBool>,
-}
-
-fn snapshot_retry_delay(interval: Duration, failures: u32) -> Duration {
-    // Uma falha pode ser transitória. A partir da segunda, espaça as tentativas.
-    (interval * (1 << failures.saturating_sub(1).min(9))).min(Duration::from_secs(300))
 }
 
 struct Session {
@@ -158,6 +154,7 @@ pub struct App {
     // Ao vivo
     thumbs: HashMap<u32, TextureHandle>,
     snap_errors: HashMap<u32, String>,
+    cached_at: HashMap<u32, SystemTime>,
     substream: bool,
     snap_interval: Arc<AtomicU64>,
 
@@ -207,6 +204,7 @@ impl App {
             fullscreen: false,
             thumbs: HashMap::new(),
             snap_errors: HashMap::new(),
+            cached_at: HashMap::new(),
             substream: false,
             snap_interval: Arc::new(AtomicU64::new(60)),
             rec_channel: 1,
@@ -279,44 +277,14 @@ impl App {
             let (dvr, alive, visible, tx, ctx) =
                 (dvr.clone(), alive.clone(), live_visible.clone(), self.tx.clone(), self.ctx.clone());
             let interval = self.snap_interval.clone();
-            let n = channels.len() as u32;
+            let count = channels.len();
+            let serial = info.iter().find(|(k, _)| k == "serialNumber" || k == "sn").map_or("", |(_, v)| v.as_str());
+            let cache = snapshots::cache_dir(dvr.cache_identity(serial));
             std::thread::spawn(move || {
-                // Guarda as falhas por canal só durante esta sessão.
-                let mut failures = HashMap::<u32, (Instant, u32)>::new();
-                let mut ch = 1;
-                let mut last_round = None::<Instant>;
-                while alive.load(Ordering::Relaxed) {
-                    let delay = Duration::from_secs(interval.load(Ordering::Relaxed).max(1));
-                    if !visible.load(Ordering::Relaxed) || last_round.is_some_and(|t| t.elapsed() < delay) {
-                        std::thread::sleep(Duration::from_millis(250));
-                        continue;
-                    }
-                    if failures.get(&ch).is_none_or(|&(at, count)| at.elapsed() >= snapshot_retry_delay(delay, count)) {
-                        let img = dvr.snapshot(ch).and_then(|bytes| {
-                            let img = image::load_from_memory(&bytes).map_err(|e| e.to_string())?;
-                            let thumb = if img.width() > 640 || img.height() > 480 {
-                                img.thumbnail(640, 480)
-                            } else {
-                                img
-                            }.into_rgb8();
-                            Ok(ColorImage::from_rgb([thumb.width() as usize, thumb.height() as usize], thumb.as_raw()))
-                        });
-                        if img.is_err() {
-                            let failure = failures.entry(ch).or_insert((Instant::now(), 0));
-                            *failure = (Instant::now(), (failure.1 + 1).min(10));
-                        } else {
-                            failures.remove(&ch);
-                        }
-                        let _ = tx.send(Msg::Snapshot(ch, img));
-                        ctx.request_repaint();
-                    }
-                    if ch == n {
-                        last_round = Some(Instant::now());
-                        ch = 1;
-                    } else {
-                        ch += 1;
-                    }
-                }
+                snapshots::run(&dvr, count, cache.as_deref(), &alive, &visible, &interval, |ch, result| {
+                    let _ = tx.send(Msg::Snapshot(alive.clone(), ch, result));
+                    ctx.request_repaint();
+                });
             });
         }
 
@@ -370,6 +338,7 @@ impl App {
         self.close_player();
         self.session = None;
         self.thumbs.clear();
+        self.cached_at.clear();
         self.snap_errors.clear();
         self.files.clear();
         self.selected.clear();
@@ -387,7 +356,13 @@ impl App {
                     self.connecting = false;
                     self.login_error = Some(e);
                 }
-                Msg::Snapshot(ch, Ok(img)) => {
+                Msg::Snapshot(session, _, _) if !session.load(Ordering::Relaxed) => continue,
+                Msg::Snapshot(_, ch, Ok(Snapshot { image: img, cached_at })) => {
+                    if let Some(time) = cached_at {
+                        self.cached_at.insert(ch, time);
+                    } else {
+                        self.cached_at.remove(&ch);
+                    }
                     self.snap_errors.remove(&ch);
                     match self.thumbs.get_mut(&ch) {
                         Some(t) => t.set(img, TextureOptions::LINEAR),
@@ -397,7 +372,7 @@ impl App {
                         }
                     }
                 }
-                Msg::Snapshot(ch, Err(e)) => {
+                Msg::Snapshot(_, ch, Err(e)) => {
                     self.snap_errors.insert(ch, e);
                 }
                 Msg::Files(r) => {
@@ -1001,18 +976,24 @@ impl App {
                             // Câmera que caiu: mantém a última imagem, escurecida, com aviso.
                             let tint = if err { Color32::from_gray(90) } else { Color32::WHITE };
                             painter.image(t.id(), rect, uv, tint);
-                            if err {
+                            let aviso = if let Some(time) = self.cached_at.get(&ch) {
+                                let date: chrono::DateTime<chrono::Local> = (*time).into();
+                                Some(format!("Salva em {}", date.format("%d/%m/%Y %H:%M")))
+                            } else if err {
+                                Some("Última imagem".to_string())
+                            } else { None };
+                            if let Some(aviso) = aviso {
                                 painter.text(
                                     rect.left_top() + egui::vec2(8.0, 8.0),
                                     egui::Align2::LEFT_TOP,
-                                    "Sem sinal",
+                                    aviso,
                                     egui::FontId::proportional(13.0),
                                     pal.warn,
                                 );
                             }
                         } else if self.snap_errors.contains_key(&ch) {
-                            painter.text(rect.center() - egui::vec2(0.0, 8.0), egui::Align2::CENTER_CENTER, "Câmera indisponível", egui::FontId::proportional(14.0), pal.muted);
-                            painter.text(rect.center() + egui::vec2(0.0, 12.0), egui::Align2::CENTER_CENTER, "sem resposta do canal", egui::FontId::proportional(12.0), pal.muted);
+                            painter.text(rect.center() - egui::vec2(0.0, 8.0), egui::Align2::CENTER_CENTER, "Miniatura indisponível", egui::FontId::proportional(14.0), pal.muted);
+                            painter.text(rect.center() + egui::vec2(0.0, 12.0), egui::Align2::CENTER_CENTER, "nova tentativa automática", egui::FontId::proportional(12.0), pal.muted);
                         } else {
                             painter.text(rect.center(), egui::Align2::CENTER_CENTER, "Carregando…", egui::FontId::proportional(13.0), pal.muted);
                         }
@@ -1900,19 +1881,5 @@ fn fmt_size(kb: u64) -> String {
         format!("{:.1} MB", kb as f64 / 1024.0)
     } else {
         format!("{kb} KB")
-    }
-}
-
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn canal_indisponivel_volta_a_ser_consultado_com_espera_limitada() {
-        let interval = Duration::from_secs(60);
-        assert_eq!(snapshot_retry_delay(interval, 1), interval);
-        assert_eq!(snapshot_retry_delay(interval, 2), Duration::from_secs(120));
-        assert_eq!(snapshot_retry_delay(interval, 4), Duration::from_secs(300));
     }
 }
