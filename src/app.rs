@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const CONFIG_SECTIONS: &[(&str, &str)] = &[
     ("ChannelTitle", "Nomes dos canais"),
@@ -71,6 +71,11 @@ struct Job {
     label: String,
     state: JobState,
     cancel: Arc<AtomicBool>,
+}
+
+fn snapshot_retry_delay(interval: Duration, failures: u32) -> Duration {
+    // Uma falha pode ser transitória. A partir da segunda, espaça as tentativas.
+    (interval * (1 << failures.saturating_sub(1).min(9))).min(Duration::from_secs(300))
 }
 
 struct Session {
@@ -203,7 +208,7 @@ impl App {
             thumbs: HashMap::new(),
             snap_errors: HashMap::new(),
             substream: false,
-            snap_interval: Arc::new(AtomicU64::new(3)),
+            snap_interval: Arc::new(AtomicU64::new(60)),
             rec_channel: 1,
             rec_date: today,
             rec_from: "00:00".into(),
@@ -276,27 +281,40 @@ impl App {
             let interval = self.snap_interval.clone();
             let n = channels.len() as u32;
             std::thread::spawn(move || {
+                // Guarda as falhas por canal só durante esta sessão.
+                let mut failures = HashMap::<u32, (Instant, u32)>::new();
+                let mut ch = 1;
+                let mut last_round = None::<Instant>;
                 while alive.load(Ordering::Relaxed) {
-                    if visible.load(Ordering::Relaxed) {
-                        for ch in 1..=n {
-                            if !alive.load(Ordering::Relaxed) || !visible.load(Ordering::Relaxed) {
-                                break;
-                            }
-                            let img = dvr.snapshot(ch).and_then(|bytes| {
-                                let img = image::load_from_memory(&bytes).map_err(|e| e.to_string())?.to_rgba8();
-                                let size = [img.width() as usize, img.height() as usize];
-                                Ok(ColorImage::from_rgba_unmultiplied(size, img.as_raw()))
-                            });
-                            let _ = tx.send(Msg::Snapshot(ch, img));
-                            ctx.request_repaint();
-                        }
-                    }
-                    let secs = interval.load(Ordering::Relaxed).max(1);
-                    for _ in 0..secs * 4 {
-                        if !alive.load(Ordering::Relaxed) {
-                            return;
-                        }
+                    let delay = Duration::from_secs(interval.load(Ordering::Relaxed).max(1));
+                    if !visible.load(Ordering::Relaxed) || last_round.is_some_and(|t| t.elapsed() < delay) {
                         std::thread::sleep(Duration::from_millis(250));
+                        continue;
+                    }
+                    if failures.get(&ch).is_none_or(|&(at, count)| at.elapsed() >= snapshot_retry_delay(delay, count)) {
+                        let img = dvr.snapshot(ch).and_then(|bytes| {
+                            let img = image::load_from_memory(&bytes).map_err(|e| e.to_string())?;
+                            let thumb = if img.width() > 640 || img.height() > 480 {
+                                img.thumbnail(640, 480)
+                            } else {
+                                img
+                            }.into_rgb8();
+                            Ok(ColorImage::from_rgb([thumb.width() as usize, thumb.height() as usize], thumb.as_raw()))
+                        });
+                        if img.is_err() {
+                            let failure = failures.entry(ch).or_insert((Instant::now(), 0));
+                            *failure = (Instant::now(), (failure.1 + 1).min(10));
+                        } else {
+                            failures.remove(&ch);
+                        }
+                        let _ = tx.send(Msg::Snapshot(ch, img));
+                        ctx.request_repaint();
+                    }
+                    if ch == n {
+                        last_round = Some(Instant::now());
+                        ch = 1;
+                    } else {
+                        ch += 1;
                     }
                 }
             });
@@ -492,6 +510,9 @@ impl App {
     }
 
     fn open(&mut self, src: Source) {
+        if let Some(s) = &self.session {
+            s.live_visible.store(false, Ordering::Relaxed);
+        }
         self.view = Some(PlayerView { src, player: None, texture: None, offset: 0.0, seek: None, error: None });
         self.restart_player();
     }
@@ -698,7 +719,11 @@ impl App {
         let resp = ui.allocate_rect(rect, egui::Sense::click());
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0.0, Color32::BLACK);
-        if let Some(t) = &v.texture {
+        let preview = match src {
+            Source::Live { ch, .. } => self.thumbs.get(&ch),
+            Source::Playback { .. } => None,
+        };
+        if let Some(t) = v.texture.as_ref().or(preview) {
             let size = t.size_vec2();
             let scale = (rect.width() / size.x).min(rect.height() / size.y);
             let r = egui::Rect::from_center_size(rect.center(), size * scale);
@@ -714,6 +739,7 @@ impl App {
                     Source::Live { .. } => "transmissão encerrada pelo DVR".to_string(),
                 }),
                 Some(e) => Some(format!("erro: {e}")),
+                None if v.texture.is_none() && preview.is_some() => Some("Última miniatura · conectando ao vivo…".into()),
                 None if !p.has_started() => Some(format!("conectando… {}s", p.waiting_secs())),
                 None => None,
             }
@@ -1874,5 +1900,19 @@ fn fmt_size(kb: u64) -> String {
         format!("{:.1} MB", kb as f64 / 1024.0)
     } else {
         format!("{kb} KB")
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canal_indisponivel_volta_a_ser_consultado_com_espera_limitada() {
+        let interval = Duration::from_secs(60);
+        assert_eq!(snapshot_retry_delay(interval, 1), interval);
+        assert_eq!(snapshot_retry_delay(interval, 2), Duration::from_secs(120));
+        assert_eq!(snapshot_retry_delay(interval, 4), Duration::from_secs(300));
     }
 }

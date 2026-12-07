@@ -28,7 +28,8 @@ impl Player {
         let mut cmd = Command::new("ffmpeg");
         cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-rtsp_transport", "tcp"]);
         if low_latency {
-            cmd.args(["-fflags", "nobuffer", "-flags", "low_delay"]);
+            // Mantém o primeiro quadro-chave recebido durante a sondagem.
+            cmd.args(["-allowed_media_types", "video", "-analyzeduration", "500000", "-flags", "low_delay"]);
         }
         cmd.args(["-i", url, "-an", "-sn"])
             .args(["-vf", &format!("scale='min({max_width},iw)':-2")])
