@@ -1,0 +1,67 @@
+name: Release
+
+# Disparado à mão: um release é entrega, não algo para sair a cada push.
+# Gera o AppImage e publica o arquivo e o SHA256SUMS dele. O pacote do Arch
+# sai pelo arch-repo (dvrview-git), a partir do main.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag da release (em branco usa v<versão do Cargo.toml>)"
+        required: false
+        type: string
+      prerelease:
+        description: "Marcar como pré-lançamento"
+        required: false
+        default: false
+        type: boolean
+
+# Necessário para criar a release e subir os arquivos nela.
+permissions:
+  contents: write
+
+jobs:
+  linux:
+    uses: ./.github/workflows/appimage.yml
+    with:
+      tag: ${{ inputs.tag }}
+
+  publicar:
+    needs: [linux]
+    runs-on: ubuntu-24.04
+
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dvrview-*-x64
+          path: dist
+          merge-multiple: true
+
+      # Acompanha os arquivos: é a forma de quem baixa conferir que chegaram
+      # inteiros.
+      - name: Calcula o SHA256
+        run: |
+          cd dist
+          ls -la
+          sha256sum dvrview-* > SHA256SUMS
+          cat SHA256SUMS
+
+      # `gh` já vem no runner, então nada de terceiros para publicar. Uma
+      # release que já exista é reaproveitada, com os arquivos substituídos.
+      # A tag nasce no commit que foi compilado.
+      - name: Publica na release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.linux.outputs.tag }}
+          VERSAO: ${{ needs.linux.outputs.versao }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* \
+              --target "$GITHUB_SHA" \
+              --title "dvrview $VERSAO" \
+              --generate-notes \
+              ${{ inputs.prerelease && '--prerelease' || '' }}
+          fi

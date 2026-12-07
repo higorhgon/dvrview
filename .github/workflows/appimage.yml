@@ -1,0 +1,77 @@
+name: AppImage
+
+# Gera o AppImage do dvrview num container Ubuntu 24.04 LTS. Reaproveitado pelo
+# CI e pelo workflow de release, e também disparável manualmente para testar.
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: "Tag da release (em branco usa v<versão do Cargo.toml>)"
+        required: false
+        type: string
+        default: ""
+    outputs:
+      versao:
+        description: "Versão lida do Cargo.toml"
+        value: ${{ jobs.appimage.outputs.versao }}
+      tag:
+        description: "Tag final da release"
+        value: ${{ jobs.appimage.outputs.tag }}
+  workflow_dispatch:
+
+jobs:
+  appimage:
+    runs-on: ubuntu-24.04
+
+    outputs:
+      versao: ${{ steps.pacote.outputs.versao }}
+      tag: ${{ steps.pacote.outputs.tag }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # bin/appimage compila dentro do container Ubuntu 24.04 descrito em
+      # packaging/appimage.Dockerfile, o mesmo caminho de quem gera na
+      # própria máquina; então o arquivo publicado aqui é o que se obtém lá.
+      # É a glibc desse container, não a do runner, que decide onde ele roda.
+      - name: Gera o AppImage
+        run: ./bin/appimage
+
+      # Sem tela não dá para abrir a janela; o --diag sem senha carrega o
+      # binário com o libssl que vai junto e sai, e o ffmpeg embutido responde.
+      - name: Confere que roda num Ubuntu 24.04 limpo
+        run: |
+          docker run --rm -v "$PWD/dist":/d:ro ubuntu:24.04 sh -c '
+            set -e
+            cd /tmp && /d/dvrview-*-x86_64.AppImage --appimage-extract >/dev/null
+            export HOME=/tmp/casa && mkdir -p "$HOME"
+            ./squashfs-root/AppRun --diag
+            ./squashfs-root/usr/bin/ffmpeg -hide_banner -version | head -1'
+
+      - name: Descobre a versão e o arquivo
+        id: pacote
+        # A tag entra pelo ambiente, não interpolada no meio do script: um
+        # `${{ }}` de texto livre vira parte do shell antes de ele rodar.
+        env:
+          TAG_PEDIDA: ${{ inputs.tag }}
+        run: |
+          versao="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          arquivo="dist/dvrview-$versao-x86_64.AppImage"
+          if [ ! -f "$arquivo" ]; then
+            echo "O AppImage esperado nao apareceu em $arquivo. O que ha em dist/:" >&2
+            ls -la dist/ >&2
+            exit 1
+          fi
+          tag="$TAG_PEDIDA"
+          [ -n "$tag" ] || tag="v$versao"
+          {
+            echo "versao=$versao"
+            echo "tag=$tag"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dvrview-linux-x64
+          path: dist/*.AppImage
+          if-no-files-found: error
+          retention-days: 7

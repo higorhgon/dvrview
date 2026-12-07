@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  # Arch é a plataforma alvo (Omarchy) e traz as versões que o dvrview usa.
+  arch:
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+
+    steps:
+      - name: Instala as dependências
+        run: |
+          pacman -Syu --noconfirm --needed \
+            base-devel git rust openssl pkgconf
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: arch-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: arch-cargo-
+
+      - name: Testa
+        run: ./bin/test
+
+      - name: Compila
+        run: ./bin/build
+
+  # Compila o AppImage no container Ubuntu 24.04 e confere que ele sobe, sem
+  # publicar nada (isso fica só no release.yml).
+  appimage:
+    uses: ./.github/workflows/appimage.yml
