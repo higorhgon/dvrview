@@ -23,13 +23,14 @@ RUN curl -fsSL https://sh.rustup.rs | sh -s -- -y -q --profile minimal --default
 # ffmpeg do Ubuntu levaria dezenas de bibliotecas junto.
 # Os nomes trazem a versão e saem da release quando chega outra, então a
 # estável mais nova (nX.Y, não a master) é escolhida pela API do GitHub.
-RUN arquivo="$(curl -fsSL https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/tags/latest \
+ARG FFMPEG_URL
+RUN url="$FFMPEG_URL"; if [ -z "$url" ]; then \
+    arquivo="$(curl -fsSL https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/tags/latest \
         | grep -o '"name": *"ffmpeg-n[0-9.]*-latest-linux64-gpl-[0-9.]*\.tar\.xz"' \
         | sed 's/.*"\(ffmpeg-[^"]*\)"/\1/' | sort -V | tail -1)" \
     && test -n "$arquivo" \
-    && echo "FFmpeg: $arquivo" \
-    && curl -fsSL -o /tmp/ffmpeg.tar.xz \
-        "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/$arquivo" \
+    && url="https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/$arquivo" || exit 1; fi \
+    && curl -fsSL --retry 3 -o /tmp/ffmpeg.tar.xz "$url" \
     && mkdir -p /opt/ffmpeg \
     && tar -xJf /tmp/ffmpeg.tar.xz -C /opt/ffmpeg --strip-components=1 \
     && rm /tmp/ffmpeg.tar.xz \

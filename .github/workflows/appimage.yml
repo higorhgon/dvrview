@@ -35,7 +35,14 @@ jobs:
       # própria máquina; então o arquivo publicado aqui é o que se obtém lá.
       # É a glibc desse container, não a do runner, que decide onde ele roda.
       - name: Gera o AppImage
-        run: ./bin/appimage
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          FFMPEG_URL=$(gh api repos/BtbN/FFmpeg-Builds/releases/tags/latest \
+            --jq '.assets[].browser_download_url' | grep -E '/ffmpeg-n[0-9.]+-latest-linux64-gpl-[0-9.]+\.tar\.xz$' | sort -V | tail -1)
+          test -n "$FFMPEG_URL"
+          export FFMPEG_URL
+          ./bin/appimage
 
       # Sem tela não dá para abrir a janela; o --diag sem senha carrega o
       # binário com o libssl que vai junto e sai, e o ffmpeg embutido responde.

@@ -93,7 +93,7 @@ mkdir -p "$DIST"
 
 # Feita uma vez e reaproveitada; só o build do dvrview é pago de novo.
 echo "Preparando o ambiente de build ($IMAGE)…"
-"$engine" build -q -t "$IMAGE" -f "$ROOT/packaging/appimage.Dockerfile" "$ROOT/packaging" >/dev/null
+"$engine" build --build-arg "FFMPEG_URL=${FFMPEG_URL:-}" -q -t "$IMAGE" -f "$ROOT/packaging/appimage.Dockerfile" "$ROOT/packaging" >/dev/null
 
 # O volume guarda os crates baixados entre um build e outro.
 "$engine" run --rm \
