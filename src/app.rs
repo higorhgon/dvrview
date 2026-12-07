@@ -1,6 +1,7 @@
 use crate::config::Config;
 use crate::dahua::{self, Dvr, RecordFile, Res};
 use crate::player::Player;
+use crate::theme::ThemeWatcher;
 use eframe::egui::{self, Color32, ColorImage, RichText, TextureHandle, TextureOptions};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -125,6 +126,8 @@ impl PlayerView {
 pub type DlPrefs = Arc<Mutex<(PathBuf, bool)>>;
 
 pub struct App {
+    /// Tema do Omarchy, reaplicado ao vivo quando o desktop troca de tema.
+    theme: ThemeWatcher,
     cfg: Config,
     dl_prefs: DlPrefs,
     tx: Sender<Msg>,
@@ -133,7 +136,15 @@ pub struct App {
     session: Option<Session>,
     connecting: bool,
     tab: Tab,
-    status: Option<(String, bool)>,
+    /// (mensagem, é erro, quando apareceu). Avisos somem sozinhos; erros ficam até fechar.
+    status: Option<(String, bool, std::time::Instant)>,
+    /// Erro do login, mostrado junto do formulário.
+    login_error: Option<String>,
+    show_password: bool,
+    confirm_logout: bool,
+    /// Descrição da última busca feita (diferencia "sem resultados" de "ainda não buscou").
+    last_search: Option<String>,
+    hide_unavailable: bool,
 
     // Player embutido
     view: Option<PlayerView>,
@@ -172,6 +183,7 @@ impl App {
         let today = chrono::Local::now().format("%Y-%m-%d").to_string();
         let cfg = Config::load();
         Self {
+            theme: ThemeWatcher::start(&cc.egui_ctx),
             dl_prefs: Arc::new(Mutex::new((cfg.download_dir.clone(), cfg.convert_to_mp4))),
             cfg,
             tx,
@@ -181,6 +193,11 @@ impl App {
             connecting: false,
             tab: Tab::Live,
             status: None,
+            login_error: None,
+            show_password: false,
+            confirm_logout: false,
+            last_search: None,
+            hide_unavailable: false,
             view: None,
             fullscreen: false,
             thumbs: HashMap::new(),
@@ -204,11 +221,16 @@ impl App {
         }
     }
 
+    /// Canal que nunca mostrou imagem e está respondendo com erro (provavelmente sem câmera).
+    fn is_unavailable(&self, ch: u32) -> bool {
+        self.snap_errors.contains_key(&ch) && !self.thumbs.contains_key(&ch)
+    }
+
     fn info(&mut self, s: impl Into<String>) {
-        self.status = Some((s.into(), false));
+        self.status = Some((s.into(), false, std::time::Instant::now()));
     }
     fn error(&mut self, s: impl Into<String>) {
-        self.status = Some((s.into(), true));
+        self.status = Some((s.into(), true, std::time::Instant::now()));
     }
 
     /// Executa `f` numa thread e manda o resultado de volta como mensagem.
@@ -224,6 +246,7 @@ impl App {
     fn connect(&mut self) {
         self.connecting = true;
         self.status = None;
+        self.login_error = None;
         let cfg = self.cfg.clone();
         self.spawn(move || {
             let run = || -> Res<_> {
@@ -344,7 +367,7 @@ impl App {
                 }
                 Msg::LoginFailed(e) => {
                     self.connecting = false;
-                    self.error(e);
+                    self.login_error = Some(e);
                 }
                 Msg::Snapshot(ch, Ok(img)) => {
                     self.snap_errors.remove(&ch);
@@ -444,7 +467,7 @@ impl App {
         for ch in list {
             let name = self.channel_name(ch);
             let label = format!(
-                "📦 Canal {ch} {name}  {} {} → {}",
+                "Canal {ch} {name}  {} {} → {}",
                 start.format("%d/%m/%Y"),
                 start.format("%H:%M"),
                 end.format("%H:%M")
@@ -609,11 +632,11 @@ impl App {
             }
             ui.separator();
             if let Source::Live { sub, .. } = src {
-                if ui.button("◀").on_hover_text("Canal anterior (←)").clicked() {
+                if ui.button("‹").on_hover_text("Canal anterior (←)").clicked() {
                     act = Some(Act::Channel(-1));
                 }
                 ui.strong(&title);
-                if ui.button("▶").on_hover_text("Próximo canal (→)").clicked() {
+                if ui.button("›").on_hover_text("Próximo canal (→)").clicked() {
                     act = Some(Act::Channel(1));
                 }
                 ui.separator();
@@ -627,7 +650,7 @@ impl App {
                 ui.strong(&title);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let fs = if self.fullscreen { "Sair da tela cheia" } else { "⛶ Tela cheia" };
+                let fs = if self.fullscreen { "Sair da tela cheia" } else { "Tela cheia" };
                 if ui.button(fs).on_hover_text("F ou duplo clique no vídeo").clicked() {
                     act = Some(Act::Fullscreen);
                 }
@@ -644,7 +667,7 @@ impl App {
         if let Source::Playback { start, .. } = src {
             ui.horizontal(|ui| {
                 let paused = v.player.is_none();
-                if ui.button(if paused { "▶" } else { "⏸" }).on_hover_text("Espaço").clicked() {
+                if ui.button(if paused { "Continuar" } else { "Pausar" }).on_hover_text("Espaço").clicked() {
                     act = Some(Act::Pause);
                 }
                 let total = v.total();
@@ -756,58 +779,154 @@ impl App {
     // ---------------- Telas ----------------
 
     fn ui_login(&mut self, ui: &mut egui::Ui) {
-        ui.vertical_centered(|ui| {
-            ui.add_space(40.0);
-            ui.heading("DVR Intelbras / Dahua");
-            ui.add_space(20.0);
-        });
-        let width = 420.0;
-        ui.horizontal(|ui| {
-            ui.add_space(((ui.available_width() - width) / 2.0).max(0.0));
-            ui.vertical(|ui| {
-                ui.set_width(width);
-                egui::Grid::new("login").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
-                    ui.label("Endereço");
-                    ui.text_edit_singleline(&mut self.cfg.host);
-                    ui.end_row();
-                    ui.label("Porta web");
-                    ui.horizontal(|ui| {
-                        ui.add(egui::DragValue::new(&mut self.cfg.http_port).range(1..=65535));
-                        ui.checkbox(&mut self.cfg.https, "HTTPS");
+        let pal = self.theme.palette;
+        // Largura do conteúdo do cartão; espaçamentos em múltiplos de 8.
+        const W: f32 = 360.0;
+        const FIELD_MARGIN: egui::Vec2 = egui::vec2(8.0, 6.0);
+
+        // Centraliza o cartão na vertical usando a altura medida no quadro anterior.
+        let card_h_id = egui::Id::unique("login_card_h");
+        let last_h: f32 = ui.data(|d| d.get_temp(card_h_id)).unwrap_or(480.0);
+        ui.add_space(((ui.available_height() - last_h) / 2.0).max(24.0));
+
+        let enabled = !self.connecting;
+        let mut submit = false;
+        let label = |ui: &mut egui::Ui, text: &str| {
+            ui.label(RichText::new(text).color(pal.muted));
+        };
+        let section = |ui: &mut egui::Ui, text: &str| {
+            ui.label(RichText::new(text).strong().color(pal.foreground));
+            ui.add_space(4.0);
+        };
+
+        let card = ui.vertical_centered(|ui| {
+            egui::Frame::NONE
+                .fill(pal.panel)
+                .stroke(egui::Stroke::new(1.0, pal.border))
+                .corner_radius(ui.visuals().window_corner_radius)
+                .inner_margin(24)
+                .show(ui, |ui| {
+                    ui.set_width(W);
+                    ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                        ui.label(RichText::new("DVR Viewer").size(22.0).strong().color(pal.foreground));
+                        ui.label(RichText::new("Intelbras / Dahua, sem ActiveX").color(pal.muted));
+                        ui.add_space(24.0);
+
+                        ui.add_enabled_ui(enabled, |ui| {
+                            section(ui, "Conexão");
+                            label(ui, "Endereço do DVR");
+                            let host = ui.add(
+                                egui::TextEdit::singleline(&mut self.cfg.host)
+                                    .hint_text("ex.: 192.168.1.108")
+                                    .desired_width(W)
+                                    .margin(FIELD_MARGIN),
+                            );
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    label(ui, "Porta web");
+                                    ui.horizontal(|ui| {
+                                        ui.add(egui::DragValue::new(&mut self.cfg.http_port).range(1..=65535));
+                                        ui.checkbox(&mut self.cfg.https, "HTTPS");
+                                    });
+                                });
+                                ui.add_space(24.0);
+                                ui.vertical(|ui| {
+                                    label(ui, "Porta RTSP (vídeo)");
+                                    ui.add(egui::DragValue::new(&mut self.cfg.rtsp_port).range(1..=65535));
+                                });
+                            });
+
+                            ui.add_space(24.0);
+                            section(ui, "Acesso");
+                            label(ui, "Usuário");
+                            let user = ui.add(egui::TextEdit::singleline(&mut self.cfg.user).desired_width(W).margin(FIELD_MARGIN));
+                            ui.add_space(8.0);
+                            label(ui, "Senha");
+                            let pw = ui
+                                .horizontal(|ui| {
+                                    let toggle_w = 72.0;
+                                    let pw = ui.add(
+                                        egui::TextEdit::singleline(&mut self.cfg.password)
+                                            .password(!self.show_password)
+                                            .desired_width(W - toggle_w - ui.spacing().item_spacing.x)
+                                            .margin(FIELD_MARGIN),
+                                    );
+                                    let text = if self.show_password { "Ocultar" } else { "Mostrar" };
+                                    let toggle = egui::Button::new(text).min_size(egui::vec2(toggle_w, pw.rect.height()));
+                                    if ui.add(toggle).on_hover_text("Mostrar ou ocultar a senha digitada").clicked() {
+                                        self.show_password = !self.show_password;
+                                    }
+                                    pw
+                                })
+                                .inner;
+                            submit = pw.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            ui.add_space(8.0);
+                            ui.checkbox(&mut self.cfg.remember_password, "Lembrar senha neste computador")
+                                .on_hover_text("Fica salva só aqui, em ~/.config/dvrview, legível apenas pelo seu usuário.");
+
+                            // Foco inicial: senha quando o resto já está preenchido; senão, o primeiro campo vazio.
+                            let focus_id = egui::Id::unique("login_focus_done");
+                            if !ui.data(|d| d.get_temp::<bool>(focus_id).unwrap_or(false)) {
+                                let target = if self.cfg.host.trim().is_empty() {
+                                    host
+                                } else if self.cfg.user.trim().is_empty() {
+                                    user
+                                } else {
+                                    pw
+                                };
+                                target.request_focus();
+                                ui.data_mut(|d| d.insert_temp(focus_id, true));
+                            }
+                        });
+
+                        ui.add_space(24.0);
+                        // Ação principal: botão largo na cor de destaque do tema.
+                        let text = if self.connecting { "Conectando…" } else { "Conectar" };
+                        let btn = egui::Button::new(RichText::new(text).strong().color(pal.accent_text))
+                            .fill(pal.accent)
+                            .min_size(egui::vec2(W, 36.0));
+                        // O texto do botão segue o alinhamento do layout: centraliza só aqui.
+                        let resp = ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| ui.add_enabled(enabled, btn)).inner;
+                        if self.connecting {
+                            let spot = egui::Rect::from_center_size(resp.rect.right_center() - egui::vec2(20.0, 0.0), egui::vec2(16.0, 16.0));
+                            ui.put(spot, egui::Spinner::new().color(pal.accent_text));
+                        }
+                        if resp.clicked() {
+                            submit = true;
+                        }
+
+                        if let Some(e) = &self.login_error {
+                            ui.add_space(16.0);
+                            egui::Frame::NONE
+                                .fill(pal.panel.lerp_to_gamma(pal.error, 0.12))
+                                .stroke(egui::Stroke::new(1.0, pal.error))
+                                .corner_radius(ui.visuals().widgets.inactive.corner_radius)
+                                .inner_margin(12)
+                                .show(ui, |ui| {
+                                    ui.set_width(W - 24.0);
+                                    ui.label(RichText::new("✖ Não foi possível conectar").strong().color(pal.error));
+                                    ui.label(e);
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        RichText::new("Confira endereço, portas, usuário e senha. Várias senhas erradas seguidas bloqueiam o usuário no DVR por alguns minutos.")
+                                            .small()
+                                            .color(pal.muted),
+                                    );
+                                });
+                        }
                     });
-                    ui.end_row();
-                    ui.label("Porta RTSP");
-                    ui.add(egui::DragValue::new(&mut self.cfg.rtsp_port).range(1..=65535));
-                    ui.end_row();
-                    ui.label("Usuário");
-                    ui.text_edit_singleline(&mut self.cfg.user);
-                    ui.end_row();
-                    ui.label("Senha");
-                    let pw = ui.add(egui::TextEdit::singleline(&mut self.cfg.password).password(true));
-                    if pw.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !self.connecting {
-                        self.connect();
-                    }
-                    ui.end_row();
-                    ui.label("");
-                    ui.checkbox(&mut self.cfg.remember_password, "Lembrar senha neste computador");
-                    ui.end_row();
                 });
-                ui.add_space(12.0);
-                ui.horizontal(|ui| {
-                    let btn = ui.add_enabled(!self.connecting, egui::Button::new("Conectar"));
-                    if btn.clicked() {
-                        self.connect();
-                    }
-                    if self.connecting {
-                        ui.spinner();
-                        ui.label("conectando…");
-                    }
-                });
-            });
         });
+        ui.data_mut(|d| d.insert_temp(card_h_id, card.response.rect.height()));
+
+        if submit && !self.connecting {
+            self.connect();
+        }
     }
 
     fn ui_live(&mut self, ui: &mut egui::Ui) {
+        let pal = self.theme.palette;
         let Some(s) = &self.session else { return };
         let channels = s.channels.clone();
 
@@ -821,23 +940,35 @@ impl App {
             if ui.add(egui::DragValue::new(&mut secs).range(1..=60).suffix(" s")).changed() {
                 self.snap_interval.store(secs, Ordering::Relaxed);
             }
+            ui.separator();
+            let hidden = (1..=channels.len() as u32).filter(|c| self.is_unavailable(*c)).count();
+            let label = if hidden > 0 { format!("Ocultar indisponíveis ({hidden})") } else { "Ocultar indisponíveis".into() };
+            ui.checkbox(&mut self.hide_unavailable, label)
+                .on_hover_text("Esconde canais sem câmera. Eles voltam a aparecer sozinhos se a câmera responder.");
         });
         ui.add_space(6.0);
+        // Canais a exibir, com o número real de cada um (a grade pode pular canais ocultos).
+        let visible: Vec<(u32, String)> = channels
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (i as u32 + 1, n.clone()))
+            .filter(|(ch, _)| !(self.hide_unavailable && self.is_unavailable(*ch)))
+            .collect();
 
         let mut open = None;
         egui::ScrollArea::vertical().show(ui, |ui| {
-            let cols = if channels.len() <= 4 { 2 } else if channels.len() <= 9 { 3 } else { 4 };
+            let cols = if visible.len() <= 4 { 2 } else if visible.len() <= 9 { 3 } else { 4 };
             let spacing = 8.0;
             let w = (ui.available_width() - spacing * (cols as f32 - 1.0)) / cols as f32;
             let h = w * 9.0 / 16.0;
             egui::Grid::new("live").spacing([spacing, spacing]).show(ui, |ui| {
-                for (i, name) in channels.iter().enumerate() {
-                    let ch = i as u32 + 1;
+                for (i, (ch, name)) in visible.iter().enumerate() {
+                    let ch = *ch;
                     ui.vertical(|ui| {
                         ui.set_width(w);
                         let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::click());
                         let painter = ui.painter_at(rect);
-                        painter.rect_filled(rect, 4.0, Color32::from_gray(20));
+                        painter.rect_filled(rect, 4.0, ui.visuals().extreme_bg_color);
                         if let Some(t) = self.thumbs.get(&ch) {
                             let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
                             let err = self.snap_errors.contains_key(&ch);
@@ -848,21 +979,20 @@ impl App {
                                 painter.text(
                                     rect.left_top() + egui::vec2(8.0, 8.0),
                                     egui::Align2::LEFT_TOP,
-                                    "⚠ sem sinal",
+                                    "Sem sinal",
                                     egui::FontId::proportional(13.0),
-                                    Color32::from_rgb(255, 190, 80),
+                                    pal.warn,
                                 );
                             }
                         } else if self.snap_errors.contains_key(&ch) {
-                            painter.text(rect.center() - egui::vec2(0.0, 10.0), egui::Align2::CENTER_CENTER, "📷", egui::FontId::proportional(22.0), Color32::from_gray(90));
-                            painter.text(rect.center() + egui::vec2(0.0, 14.0), egui::Align2::CENTER_CENTER, "Câmera indisponível", egui::FontId::proportional(14.0), Color32::GRAY);
+                            painter.text(rect.center() - egui::vec2(0.0, 8.0), egui::Align2::CENTER_CENTER, "Câmera indisponível", egui::FontId::proportional(14.0), pal.muted);
+                            painter.text(rect.center() + egui::vec2(0.0, 12.0), egui::Align2::CENTER_CENTER, "sem resposta do canal", egui::FontId::proportional(12.0), pal.muted);
                         } else {
-                            painter.text(rect.center(), egui::Align2::CENTER_CENTER, "carregando…", egui::FontId::proportional(13.0), Color32::GRAY);
+                            painter.text(rect.center(), egui::Align2::CENTER_CENTER, "Carregando…", egui::FontId::proportional(13.0), pal.muted);
                         }
                         if resp.hovered() {
-                            painter.rect_stroke(rect, 4.0, egui::Stroke::new(2.0, Color32::LIGHT_BLUE), egui::StrokeKind::Inside);
+                            painter.rect_stroke(rect, 4.0, egui::Stroke::new(2.0, pal.accent), egui::StrokeKind::Inside);
                         }
-                        let title = format!("{ch} - {name}");
                         let hover = match self.snap_errors.get(&ch) {
                             Some(e) => format!("Clique para tentar assistir ao vivo\n\nDetalhe: {e}"),
                             None => "Clique para assistir ao vivo".to_string(),
@@ -870,7 +1000,10 @@ impl App {
                         if resp.on_hover_text(hover).clicked() {
                             open = Some(ch);
                         }
-                        ui.label(title);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(ch.to_string()).color(pal.muted).monospace());
+                            ui.label(name.as_str());
+                        });
                     });
                     if (i + 1) % cols == 0 {
                         ui.end_row();
@@ -884,6 +1017,7 @@ impl App {
     }
 
     fn ui_records(&mut self, ui: &mut egui::Ui) {
+        let pal = self.theme.palette;
         let Some(s) = &self.session else { return };
         let dvr = s.dvr.clone();
         let channels = s.channels.clone();
@@ -906,11 +1040,11 @@ impl App {
             ui.label("Data");
             let today = chrono::Local::now().date_naive();
             let mut date = chrono::NaiveDate::parse_from_str(&self.rec_date, "%Y-%m-%d").unwrap_or(today);
-            if ui.small_button("◀").on_hover_text("Dia anterior").clicked() {
+            if ui.button("‹").on_hover_text("Dia anterior").clicked() {
                 date -= chrono::Duration::days(1);
             }
             crate::datepicker::date_picker(ui, "rec_date", &mut date);
-            if ui.add_enabled(date < today, egui::Button::new("▶").small()).on_hover_text("Próximo dia").clicked() {
+            if ui.add_enabled(date < today, egui::Button::new("›")).on_hover_text("Próximo dia").clicked() {
                 date += chrono::Duration::days(1);
             }
             self.rec_date = date.format("%Y-%m-%d").to_string();
@@ -920,27 +1054,32 @@ impl App {
             ui.label("às");
             ui.add(egui::TextEdit::singleline(&mut self.rec_to).desired_width(50.0));
             ui.separator();
-            let search = ui.add_enabled(!self.searching, egui::Button::new("🔍 Buscar"));
+            let range_err = self.range().err();
+            let search = ui.add_enabled(!self.searching && range_err.is_none(), primary_button(&pal, "Buscar"));
             if self.searching {
                 ui.spinner();
             }
             if search.clicked() {
                 self.search(dvr.clone(), channels.len() as u32);
             }
+            if let Some(e) = range_err {
+                ui.colored_label(pal.error, format!("✖ {e} — use HH:MM, ex.: 08:30"));
+            }
         });
 
+        ui.add_space(4.0);
         ui.horizontal(|ui| {
             let range = self.range();
             let enabled = range.is_ok() && self.rec_channel != 0;
             if ui
-                .add_enabled(enabled, egui::Button::new("▶ Assistir período inteiro"))
+                .add_enabled(enabled, egui::Button::new("Assistir período"))
                 .on_hover_text("Reproduz o período escolhido, direto do DVR (precisa de um canal específico)")
                 .clicked()
                 && let Ok((a, b)) = range.clone() {
                     self.open_playback(self.rec_channel, &a, &b);
                 }
             if ui
-                .add_enabled(range.is_ok(), egui::Button::new("📦 Exportar período"))
+                .add_enabled(range.is_ok(), egui::Button::new("Exportar período em MP4"))
                 .on_hover_text(
                     "Gera um único MP4 por canal com tudo o que foi gravado entre os horários escolhidos. \
                      Com \"Todos\", gera um arquivo para cada canal que tiver gravação.",
@@ -958,7 +1097,7 @@ impl App {
                     self.selected.iter_mut().for_each(|s| *s = false);
                 }
                 let n = self.selected.iter().filter(|s| **s).count();
-                if ui.add_enabled(n > 0, egui::Button::new(format!("⬇ Baixar selecionados ({n})"))).clicked() {
+                if ui.add_enabled(n > 0, egui::Button::new(format!("Baixar selecionados ({n})"))).clicked() {
                     let picked: Vec<RecordFile> = self
                         .files
                         .iter()
@@ -976,37 +1115,89 @@ impl App {
         });
         ui.separator();
 
-        let mut play: Option<RecordFile> = None;
-        let mut down: Option<RecordFile> = None;
-        egui::ScrollArea::both().auto_shrink(false).show(ui, |ui| {
-            egui::Grid::new("files").striped(true).spacing([14.0, 6.0]).show(ui, |ui| {
-                for h in ["", "Canal", "Início", "Fim", "Duração", "Tamanho", "Eventos", ""] {
-                    ui.strong(h);
-                }
-                ui.end_row();
-                for (i, f) in self.files.iter().enumerate() {
-                    ui.checkbox(&mut self.selected[i], "");
-                    ui.label(f.channel.to_string());
-                    ui.label(&f.start);
-                    ui.label(&f.end);
-                    ui.label(f.duration_secs().map(fmt_duration).unwrap_or_default());
-                    ui.label(fmt_size(f.size_kb));
-                    ui.label(&f.events);
-                    ui.horizontal(|ui| {
-                        if ui.small_button("▶").on_hover_text("Assistir").clicked() {
-                            play = Some(f.clone());
-                        }
-                        if ui.small_button("⬇").on_hover_text("Baixar").clicked() {
-                            down = Some(f.clone());
-                        }
+        // Colunas de largura fixa: cabeçalho e linhas alinham mesmo desenhando só as linhas visíveis.
+        const COLS: [(&str, f32); 8] = [
+            ("", 24.0),
+            ("Canal", 50.0),
+            ("Início", 150.0),
+            ("Fim", 150.0),
+            ("Duração", 70.0),
+            ("Tamanho", 80.0),
+            ("", 130.0),
+            ("Eventos", 160.0),
+        ];
+        let row_h = ui.spacing().interact_size.y + 4.0;
+        let cell = |ui: &mut egui::Ui, w: f32, add: &mut dyn FnMut(&mut egui::Ui)| {
+            ui.allocate_ui_with_layout(egui::vec2(w, row_h), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.set_width(w);
+                add(ui);
+            });
+        };
+
+        if !self.files.is_empty() {
+            ui.horizontal(|ui| {
+                for (h, w) in COLS {
+                    cell(ui, w, &mut |ui| {
+                        ui.strong(h);
                     });
-                    ui.end_row();
                 }
             });
-            if self.files.is_empty() && !self.searching {
-                ui.label(RichText::new("Escolha canal e período e clique em Buscar.").weak());
+        }
+
+        let mut play: Option<RecordFile> = None;
+        let mut down: Option<RecordFile> = None;
+        if self.files.is_empty() {
+            if self.searching {
+                empty_state(ui, &pal, "Buscando gravações…", &[]);
+            } else if let Some(desc) = &self.last_search {
+                empty_state(ui, &pal, "Nenhuma gravação encontrada", &[
+                    desc.as_str(),
+                    "Tente outro dia ou horário, ou escolha \"Todos\" os canais.",
+                ]);
+            } else {
+                empty_state(ui, &pal, "Procure gravações", &[
+                    "Escolha o canal, a data e o horário e clique em Buscar para listar os trechos gravados.",
+                    "Para ter um único vídeo do período inteiro, use \"Exportar período em MP4\".",
+                ]);
             }
-        });
+        } else {
+            let files = &self.files;
+            let selected = &mut self.selected;
+            egui::ScrollArea::both().auto_shrink(false).show_rows(ui, row_h, files.len(), |ui, rows| {
+                for i in rows {
+                    let f = &files[i];
+                    ui.horizontal(|ui| {
+                        let mut it = COLS.iter().map(|c| c.1);
+                        cell(ui, it.next().unwrap(), &mut |ui| {
+                            ui.checkbox(&mut selected[i], "");
+                        });
+                        let texts = [
+                            f.channel.to_string(),
+                            f.start.clone(),
+                            f.end.clone(),
+                            f.duration_secs().map(fmt_duration).unwrap_or_default(),
+                            fmt_size(f.size_kb),
+                        ];
+                        for t in texts {
+                            cell(ui, it.next().unwrap(), &mut |ui| {
+                                ui.monospace(&t);
+                            });
+                        }
+                        cell(ui, it.next().unwrap(), &mut |ui| {
+                            if ui.small_button("Assistir").clicked() {
+                                play = Some(f.clone());
+                            }
+                            if ui.small_button("Baixar").on_hover_text("Adiciona à fila de downloads").clicked() {
+                                down = Some(f.clone());
+                            }
+                        });
+                        cell(ui, it.next().unwrap(), &mut |ui| {
+                            ui.label(&f.events);
+                        });
+                    });
+                }
+            });
+        }
         if let Some(f) = play {
             self.open_playback(f.channel, &f.start, &f.end);
         }
@@ -1036,6 +1227,8 @@ impl App {
             Err(e) => return self.error(e),
         };
         self.searching = true;
+        let canal = if self.rec_channel == 0 { "todos os canais".to_string() } else { format!("canal {}", self.rec_channel) };
+        self.last_search = Some(format!("{canal}, {} das {} às {}", &start[..10], &start[11..16], &end[11..16]));
         self.files.clear();
         self.selected.clear();
         let ch = self.rec_channel;
@@ -1055,40 +1248,61 @@ impl App {
     }
 
     fn ui_downloads(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.label("Pasta de destino:");
-            let mut dir = self.cfg.download_dir.display().to_string();
-            if ui.add(egui::TextEdit::singleline(&mut dir).desired_width(360.0)).changed() {
-                self.cfg.download_dir = dir.into();
+        let pal = self.theme.palette;
+        section(ui, &pal, "Onde salvar", |ui| {
+            ui.horizontal(|ui| {
+                let mut dir = self.cfg.download_dir.display().to_string();
+                let w = (ui.available_width() - 110.0).clamp(200.0, 560.0);
+                if ui.add(egui::TextEdit::singleline(&mut dir).desired_width(w)).changed() {
+                    self.cfg.download_dir = dir.into();
+                    let _ = self.cfg.save();
+                }
+                if ui.button("Abrir pasta").clicked() {
+                    let _ = std::fs::create_dir_all(&self.cfg.download_dir);
+                    let _ = std::process::Command::new("xdg-open").arg(&self.cfg.download_dir).spawn();
+                }
+            });
+            ui.add_space(4.0);
+            if ui
+                .checkbox(&mut self.cfg.convert_to_mp4, "Converter para MP4")
+                .on_hover_text("Sem recodificar (sem perda); o .dav original é apagado depois.")
+                .changed()
+            {
                 let _ = self.cfg.save();
             }
-            if ui.button("Abrir pasta").clicked() {
-                let _ = std::fs::create_dir_all(&self.cfg.download_dir);
-                let _ = std::process::Command::new("xdg-open").arg(&self.cfg.download_dir).spawn();
-            }
+            ui.label(
+                RichText::new(
+                    "Vale para os próximos downloads. Se o DVR não permitir download direto, \
+                     o trecho é gravado via RTSP em tempo real.",
+                )
+                .color(pal.muted),
+            );
         });
-        if ui
-            .checkbox(&mut self.cfg.convert_to_mp4, "Converter para MP4 (sem perda; o .dav original é apagado)")
-            .changed()
-        {
-            let _ = self.cfg.save();
-        }
-        ui.label(
-            RichText::new(
-                "A pasta e a conversão valem para os próximos downloads. \
-                 Se o DVR não permitir download direto, o trecho é gravado via RTSP em tempo real.",
-            )
-            .weak(),
-        );
         *self.dl_prefs.lock().unwrap() = (self.cfg.download_dir.clone(), self.cfg.convert_to_mp4);
-        ui.separator();
+        ui.add_space(8.0);
 
-        if ui.add_enabled(self.jobs.iter().any(|j| matches!(j.state, JobState::Done(_) | JobState::Failed(_) | JobState::Empty(_))), egui::Button::new("Limpar concluídos")).clicked() {
-            self.jobs.retain(|j| !matches!(j.state, JobState::Done(_) | JobState::Failed(_) | JobState::Empty(_)));
+        let finished = |j: &Job| matches!(j.state, JobState::Done(_) | JobState::Failed(_) | JobState::Empty(_));
+        if !self.jobs.is_empty() {
+            ui.horizontal(|ui| {
+                ui.strong(format!("Fila ({})", self.jobs.len()));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.add_enabled(self.jobs.iter().any(finished), egui::Button::new("Limpar concluídos")).clicked() {
+                        self.jobs.retain(|j| !finished(j));
+                    }
+                });
+            });
         }
+        let mut go_records = false;
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             if self.jobs.is_empty() {
-                ui.label(RichText::new("Nenhum download. Use a aba Gravações.").weak());
+                empty_state(ui, &pal, "Nenhum download na fila", &[
+                    "Busque gravações e clique em Baixar, ou exporte um período inteiro.",
+                ]);
+                ui.vertical_centered(|ui| {
+                    if ui.button("Ir para Gravações").clicked() {
+                        go_records = true;
+                    }
+                });
             }
             for j in self.jobs.iter().rev() {
                 ui.group(|ui| {
@@ -1110,14 +1324,14 @@ impl App {
                         }
                         JobState::Done(path) => {
                             ui.horizontal(|ui| {
-                                ui.colored_label(Color32::LIGHT_GREEN, format!("✔ {path}"));
+                                ui.colored_label(pal.success, format!("✔ {path}"));
                                 if ui.small_button("Abrir").clicked() {
                                     let _ = std::process::Command::new("xdg-open").arg(path).spawn();
                                 }
                             });
                         }
                         JobState::Failed(e) => {
-                            ui.colored_label(Color32::LIGHT_RED, format!("✖ {e}"));
+                            ui.colored_label(pal.error, format!("✖ {e}"));
                         }
                         JobState::Empty(m) => {
                             ui.label(RichText::new(format!("— {m}")).weak());
@@ -1126,9 +1340,13 @@ impl App {
                 });
             }
         });
+        if go_records {
+            self.tab = Tab::Records;
+        }
     }
 
     fn ui_settings(&mut self, ui: &mut egui::Ui) {
+        let pal = self.theme.palette;
         let Some(s) = &self.session else { return };
         let dvr = s.dvr.clone();
 
@@ -1168,7 +1386,11 @@ impl App {
             ui.label("Filtrar");
             ui.add(egui::TextEdit::singleline(&mut self.cfg_filter).desired_width(200.0));
             ui.separator();
-            if ui.add_enabled(!changed.is_empty() && !self.cfg_loading, egui::Button::new(format!("💾 Salvar alterações ({})", changed.len()))).clicked() {
+            if ui.add_enabled(!changed.is_empty() && !self.cfg_loading, {
+                // Só ganha o destaque quando há algo para salvar.
+                let t = format!("Salvar alterações ({})", changed.len());
+                if changed.is_empty() { egui::Button::new(t) } else { primary_button(&pal, &t) }
+            }).clicked() {
                 self.cfg_confirm = true;
             }
             if ui.add_enabled(!changed.is_empty(), egui::Button::new("Descartar")).clicked() {
@@ -1179,6 +1401,12 @@ impl App {
         });
         ui.separator();
 
+        if self.cfg_values.is_empty() && !self.cfg_loading {
+            empty_state(ui, &pal, "Nenhuma seção carregada", &[
+                "Escolha uma seção acima e clique em Carregar para ver e editar os valores.",
+                "Nada muda no DVR até você clicar em Salvar e confirmar.",
+            ]);
+        }
         let filter = self.cfg_filter.to_lowercase();
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             egui::Grid::new("cfg").striped(true).num_columns(2).spacing([16.0, 4.0]).show(ui, |ui| {
@@ -1187,7 +1415,7 @@ impl App {
                         continue;
                     }
                     let modified = o != e;
-                    let key = if modified { RichText::new(k.as_str()).color(Color32::YELLOW) } else { RichText::new(k.as_str()) };
+                    let key = if modified { RichText::new(k.as_str()).color(pal.warn) } else { RichText::new(k.as_str()) };
                     ui.label(key).on_hover_text(format!("original: {o}"));
                     if e == "true" || e == "false" {
                         let mut b = e == "true";
@@ -1215,7 +1443,7 @@ impl App {
                     }
                 });
                 if self.cfg_section.eq_ignore_ascii_case("Network") || self.cfg_section.eq_ignore_ascii_case("RTSP") {
-                    ui.colored_label(Color32::LIGHT_RED, "Atenção: mudar rede/portas pode fazer você perder o acesso ao DVR.");
+                    ui.colored_label(pal.error, "Atenção: mudar rede/portas pode fazer você perder o acesso ao DVR.");
                 }
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
@@ -1239,45 +1467,68 @@ impl App {
     }
 
     fn ui_device(&mut self, ui: &mut egui::Ui) {
+        let pal = self.theme.palette;
         let Some(s) = &self.session else { return };
         let dvr = s.dvr.clone();
-        ui.heading("Informações");
-        egui::Grid::new("info").striped(true).num_columns(2).show(ui, |ui| {
-            for (k, v) in &s.info {
-                ui.label(k);
-                ui.label(v);
-                ui.end_row();
-            }
-            ui.label("Canais");
-            ui.label(s.channels.len().to_string());
-            ui.end_row();
-        });
-        ui.add_space(10.0);
-        ui.horizontal(|ui| {
-            ui.heading("Armazenamento (HD)");
-            if ui.button("Consultar").clicked() {
-                self.spawn(move || Msg::Storage(dvr.storage_info()));
-            }
-        });
+        let mut query = false;
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            egui::Grid::new("storage").striped(true).num_columns(2).show(ui, |ui| {
-                for (k, v) in &s.storage {
-                    let v = if k.contains("TotalBytes") || k.contains("UsedBytes") {
-                        v.trim().parse::<f64>().map(|b| format!("{:.1} GB", b / 1e9)).unwrap_or(v.clone())
-                    } else {
-                        v.clone()
-                    };
-                    ui.label(k);
-                    ui.label(v);
+            section(ui, &pal, "Aparelho", |ui| {
+                egui::Grid::new("info").num_columns(2).spacing([24.0, 6.0]).show(ui, |ui| {
+                    let serial = s.info.iter().find(|(k, _)| k == "serialNumber").map(|(_, v)| v.as_str());
+                    for (k, v) in &s.info {
+                        // "sn" repete o número de série.
+                        if k == "sn" && Some(v.as_str()) == serial {
+                            continue;
+                        }
+                        ui.label(RichText::new(info_label(k)).color(pal.muted)).on_hover_text(k);
+                        ui.label(v);
+                        ui.end_row();
+                    }
+                    ui.label(RichText::new("Canais").color(pal.muted));
+                    ui.label(s.channels.len().to_string());
                     ui.end_row();
+                });
+            });
+            ui.add_space(12.0);
+            section(ui, &pal, "Armazenamento (HD)", |ui| {
+                if s.storage.is_empty() {
+                    ui.label(RichText::new("Consulta a capacidade e o uso dos discos do DVR.").color(pal.muted));
+                } else {
+                    egui::Grid::new("storage").num_columns(2).spacing([24.0, 6.0]).show(ui, |ui| {
+                        for (k, v) in &s.storage {
+                            let v = if k.contains("TotalBytes") || k.contains("UsedBytes") {
+                                v.trim().parse::<f64>().map(|b| format!("{:.1} GB", b / 1e9)).unwrap_or(v.clone())
+                            } else {
+                                v.clone()
+                            };
+                            ui.label(RichText::new(k.as_str()).color(pal.muted));
+                            ui.label(v);
+                            ui.end_row();
+                        }
+                    });
+                }
+                ui.add_space(6.0);
+                let label = if s.storage.is_empty() { "Consultar" } else { "Atualizar" };
+                if ui.button(label).clicked() {
+                    query = true;
                 }
             });
         });
+        if query {
+            self.spawn(move || Msg::Storage(dvr.storage_info()));
+        }
     }
 }
 
 impl eframe::App for App {
+    /// Fundo da janela = painel do tema, já com a transparência do Omarchy (blur do Hyprland aparece).
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        visuals.panel_fill.to_normalized_gamma_f32()
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.theme.update(ui.ctx());
+        let pal = self.theme.palette;
         self.handle_messages();
 
         if let Some(s) = &self.session {
@@ -1295,19 +1546,39 @@ impl eframe::App for App {
             return;
         }
 
-        egui::Panel::bottom("status").show(ui, |ui| {
-            ui.horizontal(|ui| match &self.status {
-                Some((m, true)) => {
-                    ui.colored_label(Color32::LIGHT_RED, m);
-                }
-                Some((m, false)) => {
-                    ui.label(m);
-                }
-                None => {
-                    ui.label(RichText::new("pronto").weak());
+        // Avisos informativos somem após alguns segundos; erros ficam até o usuário fechar.
+        const INFO_SECS: u64 = 6;
+        if let Some((_, false, at)) = &self.status {
+            let left = std::time::Duration::from_secs(INFO_SECS).saturating_sub(at.elapsed());
+            if left.is_zero() {
+                self.status = None;
+            } else {
+                ui.ctx().request_repaint_after(left);
+            }
+        }
+        // O rodapé só aparece quando há mensagem.
+        let show_status = self.status.is_some();
+        if show_status {
+            egui::Panel::bottom("status").show(ui, |ui| {
+                let mut dismiss = false;
+                ui.horizontal(|ui| match &self.status {
+                    Some((m, true, _)) => {
+                        // Ícone + texto: a cor não é o único indicador de erro.
+                        ui.colored_label(pal.error, format!("✖ {m}"));
+                        if ui.small_button("✕").on_hover_text("Fechar mensagem").clicked() {
+                            dismiss = true;
+                        }
+                    }
+                    Some((m, false, _)) => {
+                        ui.label(format!("✔ {m}"));
+                    }
+                    None => {}
+                });
+                if dismiss {
+                    self.status = None;
                 }
             });
-        });
+        }
 
         if self.session.is_none() {
             egui::CentralPanel::default().show(ui, |ui| self.ui_login(ui));
@@ -1315,23 +1586,62 @@ impl eframe::App for App {
         }
 
         let prev_tab = self.tab;
-        egui::Panel::top("tabs").show(ui, |ui| {
+        egui::Panel::top("tabs")
+            .frame(egui::Frame::side_top_panel(ui.style()).inner_margin(egui::Margin::symmetric(8, 6)))
+            .show(ui, |ui| {
             ui.horizontal(|ui| {
                 let active = self.jobs.iter().filter(|j| matches!(j.state, JobState::Waiting | JobState::Running(..))).count();
-                ui.selectable_value(&mut self.tab, Tab::Live, "📹 Ao vivo");
-                ui.selectable_value(&mut self.tab, Tab::Records, "🎞 Gravações");
-                let dl = if active > 0 { format!("⬇ Downloads ({active})") } else { "⬇ Downloads".into() };
-                ui.selectable_value(&mut self.tab, Tab::Downloads, dl);
-                ui.selectable_value(&mut self.tab, Tab::Settings, "⚙ Configurações");
-                ui.selectable_value(&mut self.tab, Tab::Device, "ℹ Dispositivo");
+                // Abas só com texto: emoji muda de cor/forma conforme a fonte e briga com o tema.
+                ui.spacing_mut().button_padding = egui::vec2(10.0, 5.0);
+                ui.selectable_value(&mut self.tab, Tab::Live, "Ao vivo");
+                ui.selectable_value(&mut self.tab, Tab::Records, "Gravações");
+                let dl = if active > 0 { format!("Downloads ({active})") } else { "Downloads".into() };
+                ui.selectable_value(&mut self.tab, Tab::Downloads, dl)
+                    .on_hover_text(if active > 0 { format!("{active} em andamento ou na fila") } else { "Fila de downloads".into() });
+                ui.selectable_value(&mut self.tab, Tab::Settings, "Configurações");
+                ui.selectable_value(&mut self.tab, Tab::Device, "Dispositivo");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("Desconectar").clicked() {
-                        self.logout();
+                        if active > 0 {
+                            self.confirm_logout = true;
+                        } else {
+                            self.logout();
+                        }
                     }
                     ui.label(RichText::new(format!("{}@{}", self.cfg.user, self.cfg.host)).weak());
                 });
             });
         });
+
+        if self.confirm_logout {
+            let active = self.jobs.iter().filter(|j| matches!(j.state, JobState::Waiting | JobState::Running(..))).count();
+            let mut choice = None;
+            egui::Modal::new(egui::Id::unique("confirm_logout")).show(ui.ctx(), |ui| {
+                ui.heading("Desconectar do DVR?");
+                ui.add_space(6.0);
+                ui.label(format!("Há {active} download(s) em andamento ou na fila. Desconectar cancela todos."));
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Continuar conectado").clicked() {
+                        choice = Some(false);
+                    }
+                    if ui.button(RichText::new("Desconectar e cancelar").color(pal.error)).clicked() {
+                        choice = Some(true);
+                    }
+                });
+            });
+            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                choice = Some(false);
+            }
+            match choice {
+                Some(true) => {
+                    self.confirm_logout = false;
+                    self.logout();
+                }
+                Some(false) => self.confirm_logout = false,
+                None => {}
+            }
+        }
 
         if self.session.is_none() {
             return;
@@ -1497,6 +1807,55 @@ pub fn export_range(
     })();
     let _ = std::fs::remove_dir_all(&work);
     result
+}
+
+/// Botão de ação principal da tela: cor de destaque do tema.
+fn primary_button<'a>(pal: &crate::theme::Palette, text: &str) -> egui::Button<'a> {
+    egui::Button::new(RichText::new(text).color(pal.accent_text)).fill(pal.accent)
+}
+
+/// Bloco com título, fundo de painel e borda do tema, ocupando a largura disponível.
+fn section(ui: &mut egui::Ui, pal: &crate::theme::Palette, title: &str, add: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::NONE
+        .fill(pal.panel)
+        .stroke(egui::Stroke::new(1.0, pal.border))
+        .corner_radius(ui.visuals().window_corner_radius)
+        .inner_margin(16)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new(title).strong().size(15.0));
+            ui.add_space(8.0);
+            add(ui);
+        });
+}
+
+/// Estado vazio centralizado: título e até poucas linhas de orientação.
+fn empty_state(ui: &mut egui::Ui, pal: &crate::theme::Palette, title: &str, lines: &[&str]) {
+    ui.add_space(48.0);
+    ui.vertical_centered(|ui| {
+        ui.set_max_width(480.0);
+        ui.label(RichText::new(title).size(16.0).strong());
+        ui.add_space(6.0);
+        for l in lines {
+            ui.label(RichText::new(*l).color(pal.muted));
+        }
+        ui.add_space(12.0);
+    });
+}
+
+/// Nome legível para os campos do magicBox.
+fn info_label(key: &str) -> &str {
+    match key {
+        "type" | "deviceType" => "Modelo",
+        "processor" => "Processador",
+        "serialNumber" => "Número de série",
+        "updateSerial" => "Série de atualização",
+        "version" => "Firmware",
+        "name" => "Nome",
+        "sn" => "Série (sn)",
+        "Hora do DVR" => "Hora do DVR",
+        other => other,
+    }
 }
 
 fn fmt_duration(s: i64) -> String {

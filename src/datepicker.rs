@@ -1,4 +1,4 @@
-//! Seletor de data em português: botão "📅 dd/mm/aaaa" que abre um calendário mensal.
+//! Seletor de data em português: botão "dd/mm/aaaa" que abre um calendário mensal.
 
 use chrono::{Datelike, Duration, Local, NaiveDate};
 use eframe::egui::{self, Align, Layout, RichText, Stroke};
@@ -13,7 +13,7 @@ const DIAS: [&str; 7] = ["Dom", "Seg", "Ter", "Qua", "Qui", "Sex", "Sáb"];
 /// Datas futuras ficam desabilitadas (não existem gravações nelas).
 pub fn date_picker(ui: &mut egui::Ui, id_salt: &str, date: &mut NaiveDate) -> bool {
     let view_id = egui::Id::unique((id_salt, "mes_visivel"));
-    let button = ui.button(format!("📅 {}", date.format("%d/%m/%Y")));
+    let button = ui.button(date.format("%d/%m/%Y").to_string()).on_hover_text("Escolher data");
     if button.clicked() {
         // Ao abrir, o calendário mostra o mês da data escolhida.
         ui.data_mut(|d| d.insert_temp(view_id, first_of_month(*date)));
