@@ -21,8 +21,9 @@ fn main() -> eframe::Result {
             .with_app_id("dvrview")
             .with_inner_size([1200.0, 800.0])
             .with_min_inner_size([800.0, 500.0])
-            // Permite o fundo translúcido dos temas do Omarchy (o blur do Hyprland aparece por trás).
-            .with_transparent(true),
+            // Superfície opaca: a transparência das janelas do Omarchy é aplicada pelo Hyprland
+            // (regra em ~/.config/hypr/apps/dvrview.lua), como no herdr-app.
+            .with_transparent(false),
         ..Default::default()
     };
     eframe::run_native("dvrview", options, Box::new(|cc| Ok(Box::new(app::App::new(cc)))))

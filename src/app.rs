@@ -1521,9 +1521,14 @@ impl App {
 }
 
 impl eframe::App for App {
-    /// Fundo da janela = painel do tema, já com a transparência do Omarchy (blur do Hyprland aparece).
+    /// Com fundo translúcido (modo Transparente do Omarchy) a janela é limpa sem cor e só os
+    /// painéis pintam o fundo, uma única vez. Pintar os dois somaria as camadas.
     fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
-        visuals.panel_fill.to_normalized_gamma_f32()
+        if visuals.panel_fill.a() < 255 {
+            [0.0; 4]
+        } else {
+            visuals.panel_fill.to_normalized_gamma_f32()
+        }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {

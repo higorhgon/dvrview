@@ -21,22 +21,9 @@ fn colors_path() -> Option<PathBuf> {
     current_dir().map(|d| d.join("theme/colors.toml"))
 }
 
-fn toggles_dir() -> Option<PathBuf> {
-    dirs::home_dir().map(|h| h.join(".local/state/omarchy/toggles/hypr"))
-}
-
-/// Opacidade do fundo da janela, seguindo o toggle de transparência do Omarchy:
-/// opaca = 1.0, glassy = 0.75, transparente (padrão) = 0.96.
-fn window_opacity() -> f32 {
-    let exists = |name: &str| toggles_dir().is_some_and(|d| d.join(name).exists());
-    if !colors_path().is_some_and(|p| p.exists()) || exists("window-opaque.lua") {
-        1.0
-    } else if exists("window-glassy.lua") {
-        0.75
-    } else {
-        0.96
-    }
-}
+// A transparência das janelas (Opaco / Transparente / Glassy do Omarchy) fica toda com o
+// Hyprland, pela regra em `~/.config/hypr/apps/dvrview.lua` (ver README), como no herdr-app.
+// O app só desenha o fundo sólido do tema.
 
 /// Arredondamento das janelas do Hyprland, para os cantos internos combinarem (0 sem Hyprland).
 fn hypr_rounding() -> u8 {
@@ -53,14 +40,12 @@ fn hypr_rounding() -> u8 {
 #[derive(PartialEq, Clone, Default)]
 struct Signature {
     colors: String,
-    opacity_bits: u32,
     rounding: u8,
 }
 
 fn signature(rounding: u8) -> Signature {
     Signature {
         colors: colors_path().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default(),
-        opacity_bits: window_opacity().to_bits(),
         rounding,
     }
 }
@@ -184,7 +169,7 @@ impl Palette {
             .into_iter()
             .filter_map(|(k, v)| v.as_str().map(|s| (k, s.to_string())))
             .collect();
-        Some(Self::from_colors(&colors, window_opacity()))
+        Some(Self::from_colors(&colors, 1.0))
     }
 }
 
