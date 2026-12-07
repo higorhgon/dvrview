@@ -37,16 +37,14 @@ pkgver() {
     printf '%s.r%s.g%s' "$ver" "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
 }
 
-prepare() {
-    cd "$srcdir/$pkgname"
-    export RUSTUP_TOOLCHAIN=stable
-    cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
-}
-
+# O cargo fetch fica no build(), não no prepare(): o arch-repo roda
+# `makepkg --nobuild --nodeps` para saber a versão antes de instalar o Rust,
+# e isso executa o prepare().
 build() {
     cd "$srcdir/$pkgname"
     export RUSTUP_TOOLCHAIN=stable
     export CARGO_TARGET_DIR=target
+    cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
     cargo build --release --frozen
 }
 
