@@ -1,0 +1,66 @@
+# Maintainer: Higor Henrique Prata Gonçalves <higorlhp2@gmail.com>
+
+pkgname=dvrview-git
+pkgver=0.1.0.r0.g0000000
+pkgrel=1
+pkgdesc="Cliente desktop para DVRs Intelbras/Dahua, sem ActiveX: ao vivo, gravações, downloads e configurações"
+arch=('x86_64')
+url="https://github.com/higorhgon/dvrview"
+license=('MIT')
+# O egui abre a janela pelo Wayland (ou X11) e desenha com OpenGL (libglvnd);
+# o ffmpeg decodifica o vídeo do player e converte os downloads.
+depends=(
+    'ffmpeg'
+    'gcc-libs'
+    'glibc'
+    'hicolor-icon-theme'
+    'libglvnd'
+    'libxkbcommon'
+    'openssl'
+    'wayland'
+)
+makedepends=('cargo' 'git')
+optdepends=(
+    'mpv: botão "Abrir no mpv"'
+    'xdg-utils: abrir a pasta e os vídeos baixados'
+)
+provides=('dvrview')
+conflicts=('dvrview')
+source=("$pkgname::git+$url.git")
+sha256sums=('SKIP')
+
+# Uma versão por commit, para o arch-repo recompilar a cada mudança.
+pkgver() {
+    cd "$srcdir/$pkgname"
+    local ver
+    ver=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+    printf '%s.r%s.g%s' "$ver" "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
+}
+
+prepare() {
+    cd "$srcdir/$pkgname"
+    export RUSTUP_TOOLCHAIN=stable
+    cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+    cd "$srcdir/$pkgname"
+    export RUSTUP_TOOLCHAIN=stable
+    export CARGO_TARGET_DIR=target
+    cargo build --release --frozen
+}
+
+check() {
+    cd "$srcdir/$pkgname"
+    export RUSTUP_TOOLCHAIN=stable
+    export CARGO_TARGET_DIR=target
+    cargo test --release --frozen
+}
+
+package() {
+    cd "$srcdir/$pkgname"
+    install -Dm755 target/release/dvrview "$pkgdir/usr/bin/dvrview"
+    install -Dm644 packaging/dvrview.desktop "$pkgdir/usr/share/applications/dvrview.desktop"
+    install -Dm644 packaging/dvrview.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/dvrview.svg"
+    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

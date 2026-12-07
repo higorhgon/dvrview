@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=DVR Viewer
+GenericName=Visualizador de DVR
+Comment=Câmeras ao vivo, gravações e configuração de DVRs Intelbras/Dahua
+Exec=dvrview
+Icon=dvrview
+Terminal=false
+Categories=AudioVideo;Video;Player;
+Keywords=dvr;cftv;câmera;intelbras;dahua;rtsp;
+StartupWMClass=dvrview

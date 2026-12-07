@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <rect x="2" y="2" width="60" height="60" rx="14" fill="#1e1e2e"/>
+  <!-- câmera de segurança: suporte, corpo e lente -->
+  <path d="M14 40v12M14 46h12v-14" fill="none" stroke="#a6adc8" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="17" y="18" width="34" height="16" rx="5" transform="rotate(14 34 26)" fill="#89b4fa"/>
+  <circle cx="45" cy="30" r="4.5" fill="#1e1e2e"/>
+  <circle cx="45" cy="30" r="2" fill="#89b4fa"/>
+  <circle cx="22" cy="21" r="2" fill="#f38ba8"/>
+</svg>

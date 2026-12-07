@@ -1,0 +1,119 @@
+#!/usr/bin/env sh
+# Gera o dvrview portátil: um arquivo só, com o ffmpeg e o libssl dentro.
+#
+# Por padrão compila num container Ubuntu 24.04 (packaging/appimage.Dockerfile),
+# e isso não é detalhe: um AppImage só roda onde a glibc é pelo menos tão nova
+# quanto a de onde foi gerado. Feito no Arch, rodaria só no Arch.
+#
+#   bin/appimage            compila no container (docker ou podman)
+#   bin/appimage --native   compila nesta máquina, para testar aqui
+set -eu
+
+version_of() {
+    sed -n 's/^version = "\(.*\)"/\1/p' "$1/Cargo.toml" | head -1
+}
+
+# Da árvore de fontes ao arquivo pronto. Também chamada de dentro do
+# container, que faz source deste script para isso.
+build_appimage() {
+    work="$1"
+    out="$2"
+    version="$3"
+
+    cd "$work"
+    rm -rf AppDir
+    cargo build --release --locked
+
+    install -Dm755 target/release/dvrview AppDir/usr/bin/dvrview
+    install -Dm644 packaging/dvrview.desktop AppDir/usr/share/applications/dvrview.desktop
+    install -Dm644 packaging/dvrview.svg AppDir/usr/share/icons/hicolor/scalable/apps/dvrview.svg
+    install -Dm644 LICENSE AppDir/usr/share/licenses/dvrview/LICENSE
+
+    # O ffmpeg vai junto quando há um (FFMPEG_DIR, o estático do container);
+    # fora dele, o AppImage usa o ffmpeg do sistema.
+    if [ -n "${FFMPEG_DIR:-}" ] && [ -x "$FFMPEG_DIR/bin/ffmpeg" ]; then
+        install -Dm755 "$FFMPEG_DIR/bin/ffmpeg" AppDir/usr/bin/ffmpeg
+        install -Dm644 "$FFMPEG_DIR/LICENSE.txt" AppDir/usr/share/licenses/ffmpeg/LICENSE.txt
+    fi
+
+    # O linuxdeploy é um AppImage também, extraído em vez de montado, porque
+    # container não tem FUSE.
+    tools="$work/.appimage-tools"
+    mkdir -p "$tools"
+    if [ ! -x "$tools/linuxdeploy" ]; then
+        curl -fsSL -o "$tools/linuxdeploy" \
+            "https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage"
+        chmod +x "$tools/linuxdeploy"
+    fi
+
+    # O egui abre o Wayland/X11 e o OpenGL por dlopen: essas bibliotecas são
+    # do sistema (as do driver de vídeo não podem viajar) e o linuxdeploy não
+    # as vê. Ele leva o que o binário liga direto, como o libssl.
+    APPIMAGE_EXTRACT_AND_RUN=1 VERSION="$version" "$tools/linuxdeploy" \
+        --appdir AppDir \
+        --desktop-file AppDir/usr/share/applications/dvrview.desktop \
+        --icon-file AppDir/usr/share/icons/hicolor/scalable/apps/dvrview.svg \
+        --custom-apprun "$work/packaging/AppRun" \
+        --output appimage
+
+    # O linuxdeploy dá ao arquivo o Name do .desktop; a release usa o comando.
+    mkdir -p "$out"
+    mv ./*.AppImage "$out/dvrview-$version-x86_64.AppImage"
+}
+
+# O container faz source deste arquivo para reaproveitar build_appimage() e
+# para aqui. Por variável, não argumento, porque o `.` do dash (o /bin/sh do
+# Ubuntu) não repassa argumentos.
+if [ "${DVRVIEW_APPIMAGE_SOURCE_ONLY:-}" = "1" ]; then
+    return 0
+fi
+
+ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+DIST="$ROOT/dist"
+IMAGE="dvrview-appimage:ubuntu-24.04"
+
+if [ "${1:-}" = "--native" ]; then
+    build_appimage "$ROOT" "$DIST" "$(version_of "$ROOT")"
+    echo "Gerado: $DIST/dvrview-$(version_of "$ROOT")-x86_64.AppImage"
+    echo "Feito nesta máquina: roda só onde a glibc for pelo menos tão nova quanto a daqui."
+    exit 0
+fi
+
+if command -v docker >/dev/null 2>&1; then
+    engine=docker
+elif command -v podman >/dev/null 2>&1; then
+    engine=podman
+else
+    echo "docker ou podman são necessários para gerar um AppImage portátil." >&2
+    echo "Use 'bin/appimage --native' para gerar um que rode só nesta máquina." >&2
+    exit 1
+fi
+
+mkdir -p "$DIST"
+
+# Feita uma vez e reaproveitada; só o build do dvrview é pago de novo.
+echo "Preparando o ambiente de build ($IMAGE)…"
+"$engine" build -q -t "$IMAGE" -f "$ROOT/packaging/appimage.Dockerfile" "$ROOT/packaging" >/dev/null
+
+# O volume guarda os crates baixados entre um build e outro.
+"$engine" run --rm \
+    -v "$ROOT":/src:ro \
+    -v "$DIST":/out \
+    -v dvrview-cargo-registry:/opt/cargo/registry \
+    -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
+    "$IMAGE" sh -c '
+set -eu
+mkdir /work
+cd /src
+# Só o que o git conhece (rastreado ou novo), sem target/ e dist/ de quem roda.
+git -c safe.directory=/src ls-files -co --exclude-standard -z | xargs -0 cp --parents -t /work
+cd /work
+export DVRVIEW_APPIMAGE_SOURCE_ONLY=1
+. ./bin/appimage
+unset DVRVIEW_APPIMAGE_SOURCE_ONLY
+build_appimage /work /out "$(version_of /work)"
+chown "$HOST_UID:$HOST_GID" /out/dvrview-*.AppImage
+'
+
+echo "Gerado em $DIST:"
+ls -1 "$DIST"

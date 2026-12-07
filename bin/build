@@ -1,0 +1,5 @@
+#!/usr/bin/env sh
+# Compila o dvrview em modo release (target/release/dvrview).
+set -eu
+cd "$(dirname "$0")/.."
+cargo build --release --locked

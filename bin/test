@@ -1,0 +1,6 @@
+#!/usr/bin/env sh
+# Testes e lint, os mesmos do CI.
+set -eu
+cd "$(dirname "$0")/.."
+cargo test --locked
+cargo clippy --locked --all-targets -- -D warnings

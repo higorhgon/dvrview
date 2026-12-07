@@ -1,1 +1,4 @@
 /target
+/dist
+/AppDir
+/.appimage-tools
