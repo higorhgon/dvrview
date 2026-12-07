@@ -1,22 +1,19 @@
 # dvrview
 
-Cliente desktop (Rust + egui) para DVRs Intelbras/Dahua, sem ActiveX.
+Cliente desktop para DVRs Intelbras/Dahua, feito em Rust com egui. Não precisa de ActiveX nem de Internet Explorer.
 
-- **Ao vivo**: miniaturas de todos os canais; clique abre o vídeo no player embutido
-  (HD ou leve, troca de canal com ← →, tela cheia com F ou duplo clique, Esc volta).
-- **Gravações**: busca por canal/data/horário, reprodução no player embutido com barra de tempo,
-  pausa (Espaço) e ±30 s (← →), e download em lote.
-- **Exportar período**: gera um único MP4 por canal com tudo o que foi gravado entre dois horários
-  (o DVR corta no período; os blocos de até 1 h são unidos sem recodificar).
-  Download direto do `.dav` pela API (rápido) e conversão para `.mp4` sem recodificar;
-  se o DVR não permitir, grava o trecho via RTSP de playback (em tempo real).
-- **Configurações**: lê e altera qualquer seção do `configManager.cgi` (codificação, imagem,
-  gravação, detecção de movimento, rede, NTP...), com confirmação antes de aplicar.
-- **Dispositivo**: modelo, firmware, número de série, hora e estado do HD.
+O que dá para fazer:
+
+- Ver todos os canais ao vivo em miniaturas. Um clique abre o canal no player do app, em HD ou na versão leve. As setas ← → trocam de canal, F ou duplo clique põe em tela cheia e Esc volta.
+- Buscar gravações por canal, data e horário e assistir no próprio app, com barra de tempo, pausa no Espaço e as setas ← → para voltar ou avançar 30 s.
+- Baixar gravações, uma a uma ou em lote. O `.dav` vem direto da API do DVR e é convertido para `.mp4` sem recodificar. Se o DVR não permitir o download direto, o trecho é gravado pelo RTSP em tempo real.
+- Exportar um período inteiro: um único MP4 por canal com tudo o que foi gravado entre dois horários. O DVR corta o período e os blocos de até 1 h são unidos sem recodificar.
+- Ler e alterar as configurações do DVR, seção por seção (codificação, imagem, gravação, detecção de movimento, rede, NTP etc.). Nada é aplicado sem você confirmar.
+- Ver modelo, firmware, número de série, hora e estado do HD.
 
 ## Requisitos
 
-`ffmpeg` no PATH (decodifica o vídeo do player). `mpv` é opcional (botão "Abrir no mpv").
+Precisa do `ffmpeg` no PATH, que decodifica o vídeo do player. O `mpv` é opcional e só serve para o botão "Abrir no mpv".
 
 ## Uso
 
@@ -24,10 +21,9 @@ Cliente desktop (Rust + egui) para DVRs Intelbras/Dahua, sem ActiveX.
 cargo run --release
 ```
 
-A configuração fica em `~/.config/dvrview/config.toml` (permissão 600). A senha só é gravada
-se "Lembrar senha" estiver marcado.
+A configuração fica em `~/.config/dvrview/config.toml`, com permissão 600. A senha só vai para esse arquivo se "Lembrar senha" estiver marcado.
 
-Os downloads vão para `~/Vídeos/DVR/<data>/` por padrão (alterável na aba Downloads).
+Por padrão os downloads vão para `~/Vídeos/DVR/<data>/`. Dá para mudar a pasta na aba Downloads.
 
 ## Linha de comando
 
@@ -39,4 +35,28 @@ dvrview --exportar 3 "2026-12-07 08:00:00" "2026-12-07 12:00:00" [pasta]
 dvrview --diag [pasta]
 ```
 
-Usam a senha salva no app ou a variável `DVRVIEW_PASSWORD`.
+Os dois comandos usam a variável `DVRVIEW_PASSWORD`, se ela existir. Se não, usam a senha salva no app.
+
+## Omarchy
+
+As cores acompanham o tema do Omarchy. Se você trocar de tema, o app muda junto, sem reiniciar.
+
+Quem aplica a transparência das janelas (Opaco, Transparente ou Glassy) é o Hyprland. Para o dvrview seguir essa opção como os terminais, crie `~/.config/hypr/apps/dvrview.lua`:
+
+```lua
+o.transparent_window("^dvrview$")
+
+-- Fundo nítido fora do Glassy, mesmo com o blur global ligado (ex.: dock glassy).
+local state_home = os.getenv("XDG_STATE_HOME")
+if not state_home or state_home == "" then
+  state_home = (os.getenv("HOME") or "") .. "/.local/state"
+end
+local glassy = io.open(state_home .. "/omarchy/toggles/hypr/window-glassy.lua", "r")
+if glassy then
+  glassy:close()
+else
+  o.window("^dvrview$", { no_blur = true })
+end
+```
+
+Depois acrescente `require("hypr.apps.dvrview")` em `~/.config/hypr/apps.lua`.
